@@ -1,4 +1,4 @@
-// Package alarm maintains operator-facing slew alarms.
+// Package alarm manages operator alarms for crane rigs.
 package alarm
 
 import (
@@ -10,91 +10,86 @@ import (
 )
 
 type Bus struct {
-	mu       sync.Mutex
-	active   map[string]model.AlarmEvent
-	history  []model.AlarmEvent
-	capacity int
+	mu      sync.Mutex
+	active  map[string]model.Alarm
+	history []model.Alarm
+	hold    time.Duration
 }
 
-func NewBus(capacity int) *Bus {
-	if capacity < 16 {
-		capacity = 16
-	}
-	return &Bus{active: make(map[string]model.AlarmEvent), history: make([]model.AlarmEvent, 0, capacity), capacity: capacity}
+func NewBus(hold time.Duration) *Bus {
+	return &Bus{active: make(map[string]model.Alarm), history: []model.Alarm{}, hold: hold}
 }
 
-func (b *Bus) Raise(code, message, damID string, sev model.AlarmSeverity) model.AlarmEvent {
+func (b *Bus) Raise(rigID, code string, level model.AlarmLevel, message string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if existing, ok := b.active[code]; ok {
-		existing.Message = message
-		existing.RaisedAt = time.Now().UTC()
-		b.active[code] = existing
-		return existing
-	}
-	ev := model.AlarmEvent{Code: code, Severity: sev, Message: message, RigID: damID, RaisedAt: time.Now().UTC()}
-	b.active[code] = ev
-	b.pushHistoryLocked(ev)
-	return ev
+	key := rigID + ":" + code
+	a := model.Alarm{RigID: rigID, Code: code, Level: level, Message: message, Since: time.Now().UTC()}
+	b.active[key] = a
+	b.history = append(b.history, a.Clone())
 }
 
-func (b *Bus) Clear(code string) bool {
+func (b *Bus) RaiseMoment(rigID string, pct float64) {
+	b.Raise(rigID, "MOMENT_EXCEEDED", model.AlarmCritical, "moment: "+formatPct(pct))
+}
+
+func (b *Bus) RaiseWind(rigID, class string, speed float64) {
+	level := model.AlarmWarn
+	if class == "ban" {
+		level = model.AlarmCritical
+	}
+	b.Raise(rigID, "WIND_"+class, level, "wind: "+formatPct(speed))
+}
+
+func (b *Bus) RaiseStaleLoad(rigID string) { b.Raise(rigID, "STALE_LOAD", model.AlarmWarn, "stale load") }
+func (b *Bus) RaiseEmergency(rigID string) { b.Raise(rigID, "EMERGENCY", model.AlarmCritical, "emergency") }
+
+func (b *Bus) ActiveSnapshot() []model.Alarm {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	ev, ok := b.active[code]
-	if !ok {
-		return false
+	out := make([]model.Alarm, 0, len(b.active))
+	for _, a := range b.active {
+		out = append(out, a.Clone())
 	}
-	now := time.Now().UTC()
-	ev.ClearedAt = &now
-	delete(b.active, code)
-	b.pushHistoryLocked(ev)
-	return true
+	return out
 }
 
-func (b *Bus) ActiveCount() int {
+func (b *Bus) HistorySnapshot() []model.Alarm {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]model.Alarm, len(b.history))
+	copy(out, b.history)
+	return out
+}
+
+func (b *Bus) CountActive() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.active)
 }
 
-func (b *Bus) ListActive() []model.AlarmEvent {
+func (b *Bus) HasCritical() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([]model.AlarmEvent, 0, len(b.active))
-	for _, ev := range b.active {
-		out = append(out, ev)
+	for _, a := range b.active {
+		if a.Level == model.AlarmCritical {
+			return true
+		}
 	}
-	return out
+	return false
 }
 
-func (b *Bus) History() []model.AlarmEvent {
+func (b *Bus) Tick(now time.Time) {
+	if b.hold <= 0 {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([]model.AlarmEvent, len(b.history))
-	copy(out, b.history)
-	return out
-}
-
-func (b *Bus) pushHistoryLocked(ev model.AlarmEvent) {
-	b.history = append(b.history, ev)
-	if len(b.history) > b.capacity {
-		b.history = b.history[len(b.history)-b.capacity:]
+	for key, a := range b.active {
+		if now.Sub(a.Since) > b.hold {
+			delete(b.active, key)
+		}
 	}
 }
 
-func (b *Bus) RaiseLevelImbalance(damID string, bays []model.BayID) {
-	b.Raise("LEVEL_IMBALANCE", fmt.Sprintf("crest level imbalance on bays %v", bays), damID, model.SeverityCritical)
-}
-
-func (b *Bus) RaiseCraneStarved(damID, outlet string) {
-	b.Raise("FLUSH_STARVED", fmt.Sprintf("crane outlet %s starved", outlet), damID, model.SeverityCritical)
-}
-
-func (b *Bus) RaiseEStop(damID string) {
-	b.Raise("ESTOP", "emergency stop engaged — slew inhibited", damID, model.SeverityCritical)
-}
-
-func (b *Bus) RaiseWind(damID string, ntu float64) {
-	b.Raise("SEDIMENT", fmt.Sprintf("turbidity alert %.1f NTU", ntu), damID, model.SeverityWarn)
-}
+func formatPct(v float64) string { return fmt.Sprintf("%.1f", v) }

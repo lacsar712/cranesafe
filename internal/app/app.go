@@ -1,4 +1,4 @@
-﻿// Package app wires cranesafe slew subsystems into an operable controller.
+﻿// Package app wires cranesafe subsystems into a runnable site service.
 package app
 
 import (
@@ -10,317 +10,191 @@ import (
 
 	"github.com/lacsar712/cranesafe/internal/alarm"
 	"github.com/lacsar712/cranesafe/internal/api"
+	"github.com/lacsar712/cranesafe/internal/boom"
 	"github.com/lacsar712/cranesafe/internal/clock"
 	"github.com/lacsar712/cranesafe/internal/config"
+	"github.com/lacsar712/cranesafe/internal/counter"
 	"github.com/lacsar712/cranesafe/internal/crane"
 	"github.com/lacsar712/cranesafe/internal/fsm"
-	"github.com/lacsar712/cranesafe/internal/counter"
 	"github.com/lacsar712/cranesafe/internal/hook"
-	"github.com/lacsar712/cranesafe/internal/load"
 	"github.com/lacsar712/cranesafe/internal/interlock"
+	"github.com/lacsar712/cranesafe/internal/journal"
+	"github.com/lacsar712/cranesafe/internal/load"
 	"github.com/lacsar712/cranesafe/internal/model"
-	"github.com/lacsar712/cranesafe/internal/boom"
-	"github.com/lacsar712/cranesafe/internal/wind"
 	"github.com/lacsar712/cranesafe/internal/slew"
 	"github.com/lacsar712/cranesafe/internal/store"
 	"github.com/lacsar712/cranesafe/internal/telemetry"
+	"github.com/lacsar712/cranesafe/internal/wind"
 )
 
-type App struct {
-	cfg        config.Config
-	book       *boom.Book
-	store      *store.BoomStore
-	cranePlant *crane.Plant
-	craneSvc   *crane.Service
-	emitter    *hook.CountingEmitter
-	hook      *hook.Controller
-	gateFSM    *fsm.Machine
-	radial     *gate.MomentCell
-	weir       *slew.SlewBankBank
-	gates      *interlock.Counters
-	coord      *crane.Coordinator
-	alarms     *alarm.Bus
-	telem      *telemetry.Buffer
-	wind   *wind.Monitor
-	pressure   *load.PressureBank
-	clk        clock.Clock
-	aux        *AuxPlant
-	hold       *interlock.HoldConfirm
-	cancel     context.CancelFunc
-	rootCtx    context.Context
-	mu         sync.Mutex
-	flowCMS    float64
-	server     *api.Server
+type Service struct {
+	Cfg         config.Config
+	Clock       *clock.ProcessClock
+	Store       *store.RigStore
+	Group       *crane.Group
+	CraneSvc    *crane.Service
+	Coordinator *slew.Coordinator
+	FSM         *fsm.DutyMachine
+	Emitter     *slew.Emitter
+	Plant       *slew.Plant
+	BoomDriver  *boom.Driver
+	Interlock   *interlock.Guard
+	WindWindow  *interlock.WindWindow
+	LoadSensor  *load.Sensor
+	Checker     *load.Checker
+	Anemo       map[string]*wind.Anemometer
+	HookSensor  map[string]*hook.Sensor
+	Counter     *counter.CycleCounter
+	Alarms      *alarm.Bus
+	Telemetry   *telemetry.Bus
+	Journal     *journal.Writer
+	Server      *api.Server
+	HTTP        *http.Server
+	rootCtx     context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	started     bool
 }
 
-func New(cfg config.Config) (*App, error) {
+func New(cfg config.Config) (*Service, error) {
+	cfg = config.FromEnv(cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	book := boom.NewBook(cfg.RigID, cfg.BayList(), cfg.DefaultSetpointM, cfg.SensorStaleAfter)
-	st := store.NewBoomStore(cfg.RigID)
-	plant := crane.NewPlant(cfg.CraneMinInventoryM3, cfg.CraneMinHeadM, cfg.CraneMaxHeadM)
-	plant.RegisterOutlet(crane.OutletState{ID: "outlet-1", InventoryM3: 2000, HeadM: 15, Online: true})
-	craneSvc := crane.NewService(cfg.RigID, plant)
-	em := hook.NewCountingEmitter(0)
-	h := hook.NewController(em, cfg.HookMaxKN, cfg.HookMaxRateMMPerS)
-	gateFSM := fsm.NewMachine(model.CounterID(cfg.CounterID), em)
-	radial := gate.NewMomentCell(model.CounterID(cfg.CounterID), cfg.SensorStaleAfter)
-	weir := slew.NewSlewBankBank()
-	for _, bay := range cfg.BayList() {
-		ch := slew.NewChannel(bay, cfg.DefaultSetpointM, cfg.MaxSlewCMS/float64(len(cfg.BayIDs)))
-		weir.Register(ch)
-	}
-	gates := interlock.NewCounters(cfg.InterlockStrict)
-	coord := crane.NewCoordinator(cfg.OperationLeaseTTL, h, craneSvc, "outlet-1")
 	root, cancel := context.WithCancel(context.Background())
-	clk := clock.Factory(cfg.UseProcessClock, time.Now().UTC())
-	aux, err := InitAux(cfg.RigID, cfg.JournalPath)
-	if err != nil {
-		return nil, err
+	clk := clock.New(cfg.ProcessTickMS)
+	st := store.NewRigStore()
+	emitter := slew.NewEmitter()
+	plant := slew.NewPlant(emitter, 5)
+	limits := interlock.LimitsFromConfig(cfg)
+	windWindow := interlock.NewWindWindow(limits, clk)
+	guard := interlock.NewGuard(limits, windWindow)
+	loadSensor := load.NewSensor()
+	checker := load.NewChecker(loadSensor, cfg.Limits)
+	geom := boom.NewGeometry(cfg.Limits.MinRadiusM, cfg.Limits.MaxRadiusM, cfg.Limits.MinBoomAngleDeg, cfg.Limits.MaxBoomAngleDeg)
+	boomDriver := boom.NewDriver(geom, 40, 5)
+	coord := slew.NewCoordinator(plant, boomDriver, guard, checker, 5)
+	machine := fsm.NewDutyMachine(emitter)
+	group := crane.NewGroup()
+	builder := crane.NewBuilder(40, 12000, 5, cfg.Limits, cfg.WindHoldWindow)
+	anemoMap := make(map[string]*wind.Anemometer)
+	hookMap := make(map[string]*hook.Sensor)
+	for _, id := range cfg.RigIDs {
+		rig := builder.Build(id, emitter, machine, st)
+		group.Register(rig)
+		anemoMap[id] = rig.Anemo
+		hookMap[id] = rig.Hook
+		guard.SetMode(id, model.DutyIdle)
 	}
-	return &App{
-		cfg: cfg, book: book, store: st, cranePlant: plant, craneSvc: craneSvc,
-		emitter: em, hook: h, gateFSM: gateFSM, radial: radial, weir: weir,
-		gates: gates, coord: coord, alarms: alarm.NewBus(cfg.AlarmCapacity),
-		telem: telemetry.NewBuffer(cfg.TelemetryBuffer),
-		wind: wind.NewMonitor("outlet-1", cfg.WindAlertNTU),
-		pressure: load.NewPressureBank(), clk: clk, aux: aux,
-		hold: &interlock.HoldConfirm{}, rootCtx: root, cancel: cancel,
-	}, nil
+	craneSvc := crane.NewService(group, coord, loadSensor, machine, st)
+	alarms := alarm.NewBus(30 * time.Second)
+	telem := telemetry.NewBus(cfg.TelemetryBuffer)
+	journalW := journal.NewWriter(cfg.JournalPath, 2000)
+	s := &Service{
+		Cfg: cfg, Clock: clk, Store: st, Group: group, CraneSvc: craneSvc,
+		Coordinator: coord, FSM: machine, Emitter: emitter, Plant: plant, BoomDriver: boomDriver,
+		Interlock: guard, WindWindow: windWindow, LoadSensor: loadSensor, Checker: checker,
+		Anemo: anemoMap, HookSensor: hookMap, Counter: counter.New(500),
+		Alarms: alarms, Telemetry: telem, Journal: journalW, rootCtx: root, cancel: cancel,
+	}
+	s.Server = api.New(cfg, s, group, st, guard, alarms, telem, journalW, clk)
+	craneSvc.Bootstrap()
+	return s, nil
 }
 
-func (a *App) Close() error {
-	a.cancel()
-	return CloseAux(a.aux)
-}
-
-func (a *App) Config() config.Config { return a.cfg }
-
-func (a *App) AttachHTTP(static http.Handler) http.Handler {
-	a.server = api.NewServer(a, static)
-	return a.server.Handler()
-}
-
-func (a *App) SeedSensors(now time.Time) error {
-	for _, bay := range a.cfg.BayList() {
-		for i := 0; i < a.cfg.SensorPerBay; i++ {
-			sample := model.LevelSample{
-				BayID: bay, SensorID: model.SensorID(fmt.Sprintf("%s-s%d", bay, i+1)),
-				Meters: a.cfg.DefaultSetpointM + float64(i)*0.01, Quality: 0.98, At: now, Source: "seed",
-			}
-			if err := a.IngestLevel(sample); err != nil {
-				return err
-			}
-		}
+func (s *Service) RequestSlew(ctx context.Context, rigID string, targetAz, targetRadius float64, reason string) error {
+	if !s.Cfg.RigKnown(rigID) {
+		return fmt.Errorf("app: unknown rig %s", rigID)
 	}
-	return a.pressure.SetPort("servo-a", 2100, now)
-}
-
-func (a *App) IngestLevel(sample model.LevelSample) error {
-	if err := a.book.UpdateSensor(sample); err != nil {
-		return fmt.Errorf("app ingest level: %w", err)
+	if err := s.CraneSvc.RequestSlew(ctx, rigID, targetAz, targetRadius, reason); err != nil {
+		return err
 	}
-	bays := a.book.AllBays()
-	a.store.ReplaceAll(bays, a.book.Mode())
-	snap := a.store.Snapshot(a.clk.Now())
-	a.telem.RecordBoom(snap)
-	ok, bad := a.book.Balanced(a.cfg.LevelDeadbandM)
-	if !ok {
-		a.alarms.RaiseLevelImbalance(a.cfg.RigID, bad)
-	} else {
-		_ = a.alarms.Clear("LEVEL_IMBALANCE")
-	}
-	if a.aux != nil && a.aux.Journal != nil {
-		_ = a.aux.Journal.Append(string(model.EventLevelIngest), sample)
-	}
+	tick := s.Clock.Tick()
+	s.Telemetry.Emit("app", "slew", rigID, tick, reason)
+	s.Journal.Append(tick, rigID, "slew", reason)
 	return nil
 }
 
-func (a *App) Status() model.DamStatus {
-	now := a.clk.Now()
-	snap := a.BoomSnapshot()
-	a.mu.Lock()
-	flow := a.flowCMS
-	a.mu.Unlock()
-	return model.DamStatus{
-		RigID: a.cfg.RigID, Mode: a.book.Mode(), Boom: snap,
-		CounterPhase: a.gateFSM.Phase(), HookPhase: a.hook.Phase(),
-		CraneHealthy: a.craneSvc.Healthy("outlet-1"),
-		InterlockOK:  a.gates.LastDecision().Allowed || a.gates.LastDecision().Code == "",
-		ActiveAlarms: a.alarms.ActiveCount(), SlewCMS: flow, UpdatedAt: now,
-	}
-}
-
-func (a *App) BoomSnapshot() model.BoomSnapshot {
-	return a.store.Snapshot(a.clk.Now())
-}
-
-func (a *App) Alarms() []model.AlarmEvent { return a.alarms.ListActive() }
-
-func (a *App) Telemetry(n int) []model.TelemetryPoint { return a.telem.Recent(n) }
-
-func (a *App) EmergencyStop() error {
-	a.gates.SetEStop(true)
-	a.book.SetMode(model.DutyModeEStop)
-	a.hook.Abort()
-	a.alarms.RaiseEStop(a.cfg.RigID)
-	a.cancel()
-	if a.aux != nil && a.aux.Journal != nil {
-		_ = a.aux.Journal.Append(string(model.EventEStop), "engaged")
-	}
-	return nil
-}
-
-func (a *App) ClearEmergencyStop() error {
-	a.gates.SetEStop(false)
-	a.book.SetMode(model.DutyModeStandby)
-	a.hook.Idle()
-	_ = a.alarms.Clear("ESTOP")
-	a.mu.Lock()
-	a.rootCtx, a.cancel = context.WithCancel(context.Background())
-	a.mu.Unlock()
-	return nil
-}
-
-func (a *App) activeCtx() context.Context {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.rootCtx
-}
-
-func (a *App) RequestSlew(cmd model.HookCommand, flowCMS, headM float64) (model.HookResult, error) {
-	if cmd.IssuedAt.IsZero() {
-		cmd.IssuedAt = a.clk.Now()
-	}
-	if err := a.EnsureServoReady(1800); err != nil {
-		return model.HookResult{
-			OperationID: cmd.OperationID, Phase: model.HookAborted,
-			Message: load.Classify(err), CompletedAt: a.clk.Now(),
-		}, err
-	}
-	snap := a.BoomSnapshot()
-	craneOK := a.craneSvc.Healthy("outlet-1")
-	decision := a.gates.Evaluate(snap, a.cfg.LevelDeadbandM, craneOK)
-	if !decision.Allowed {
-		a.alarms.Raise("INTERLOCK", fmt.Sprintf("%s: %v", decision.Code, decision.Reasons), a.cfg.RigID, model.SeverityCritical)
-		if a.aux != nil && a.aux.Journal != nil {
-			_ = a.aux.Journal.Append(string(model.EventInterlockDeny), decision)
-		}
-		return model.HookResult{
-			OperationID: cmd.OperationID, Phase: model.HookAborted, Message: decision.Code,
-			CompletedAt: a.clk.Now(),
-		}, fmt.Errorf("interlock denied: %s", decision.Code)
-	}
-	if err := load.ValidateSlew(flowCMS, a.cfg.MaxSlewCMS); err != nil {
-		return model.HookResult{
-			OperationID: cmd.OperationID, Phase: model.HookAborted, Message: load.Classify(err),
-			CompletedAt: a.clk.Now(),
-		}, fmt.Errorf("slew validate: %w", err)
-	}
-	a.book.SetMode(model.DutyModeSlew)
-	ctx := a.activeCtx()
-	res, err := a.coord.RunSlew(ctx, cmd, flowCMS, headM)
-	a.telem.RecordSlew(res)
-	if err != nil {
-		if crane.Classify(err) == "starved" {
-			a.alarms.RaiseCraneStarved(a.cfg.RigID, "outlet-1")
-		}
-		return res, err
-	}
-	a.mu.Lock()
-	a.flowCMS = flowCMS
-	a.mu.Unlock()
-	_ = a.alarms.Clear("INTERLOCK")
-	_ = a.alarms.Clear("FLUSH_STARVED")
-	if a.aux != nil && a.aux.Journal != nil {
-		_ = a.aux.Journal.Append(string(model.EventSlew), res)
-	}
-	return res, nil
-}
-
-func (a *App) CounterTransition(req model.CounterTransitionRequest) (model.CounterTransitionResult, error) {
-	if req.At.IsZero() {
-		req.At = a.clk.Now()
-	}
-	a.book.SetMode(model.DutyModeHold)
-	res, err := a.gateFSM.Transition(a.activeCtx(), req)
-	if err == nil && res.Accepted {
-		pct := gateOpenPctForPhase(res.Phase)
-		_ = a.radial.UpdateOpenPct(pct, req.At)
-	}
-	if a.aux != nil && a.aux.Journal != nil {
-		_ = a.aux.Journal.Append(string(model.EventCounterTransit), res)
+func (s *Service) Transition(ctx context.Context, rigID string, to model.DutyMode) (model.TransitionResult, error) {
+	from := s.FSM.ModeOf(rigID)
+	res, err := s.FSM.Transition(ctx, model.TransitionRequest{RigID: rigID, From: from, To: to, Tick: s.Clock.Tick()})
+	if res.Accepted {
+		s.Interlock.SetMode(rigID, to)
+		s.Journal.Append(s.Clock.Tick(), rigID, "transition", string(to))
 	}
 	return res, err
 }
 
-func gateOpenPctForPhase(p model.CounterPhase) float64 {
-	switch p {
-	case model.CounterClosed:
-		return 0
-	case model.CounterOpening:
-		return 40
-	case model.CounterOpen:
-		return 100
-	case model.CounterClosing:
-		return 60
-	default:
-		return 0
+func (s *Service) EmergencyStop(rigID string) error {
+	tick := s.Clock.Tick()
+	if err := s.CraneSvc.EmergencyStop(rigID, tick); err != nil {
+		return err
 	}
-}
-
-func (a *App) EmitterCount() int64 { return a.emitter.Count() }
-func (a *App) CranePlant() *crane.Plant { return a.cranePlant }
-func (a *App) CraneService() *crane.Service { return a.craneSvc }
-func (a *App) Coordinator() *crane.Coordinator { return a.coord }
-func (a *App) Book() *boom.Book { return a.book }
-func (a *App) Counters() *interlock.Counters { return a.gates }
-func (a *App) CounterMachine() *fsm.Machine { return a.gateFSM }
-func (a *App) SlewBank() *slew.SlewBankBank { return a.weir }
-func (a *App) SyncStoreFromBook() { a.store.ReplaceAll(a.book.AllBays(), a.book.Mode()) }
-func (a *App) IngestWind(ntu float64) {
-	r := a.wind.Ingest(ntu, a.clk.Now())
-	if r.Alert {
-		a.alarms.RaiseWind(a.cfg.RigID, ntu)
-	}
-}
-func (a *App) ProcessClock() clock.Clock { return a.clk }
-
-// EnsureServoReady wraps aux pressure check for recoverable low-pressure classification.
-func (a *App) EnsureServoReady(minKPa float64) error {
-	if a.aux == nil {
-		return nil
-	}
-	if err := a.aux.EnsureServoPressure(minKPa); err != nil {
-		return fmt.Errorf("app servo ready: %w", err)
-	}
+	s.Interlock.SetMode(rigID, model.DutyEmergency)
+	s.Alarms.RaiseEmergency(rigID)
+	s.Telemetry.Emit("app", "emergency", rigID, tick, "stop")
 	return nil
 }
 
-// OpenHoldConfirm starts the under-slew confirm window on the process clock.
-func (a *App) OpenHoldConfirm() {
-	a.hold.Open(a.clk.Now(), a.cfg.HoldOpenWindow)
-}
-
-// HoldConfirmClosed reports whether the confirm window closed using the process clock.
-func (a *App) HoldConfirmClosed() bool {
-	return a.hold.IsClosed(a.clk.Now())
-}
-
-// ApplySlewSequence steps bay open percentages through the weir channel.
-func (a *App) ApplySlewSequence(ctx context.Context, bay model.BayID, steps []float64) error {
-	ch, err := a.weir.ChannelForBay(bay)
+func (s *Service) IngestWind(sample model.WindSample) error {
+	anemo, ok := s.Anemo[sample.RigID]
+	if !ok {
+		return fmt.Errorf("app: unknown rig %s", sample.RigID)
+	}
+	err := anemo.Ingest(sample)
+	s.Interlock.SetWindFault(sample.RigID, err)
 	if err != nil {
-		return err
+		s.Alarms.RaiseWind(sample.RigID, wind.Classify(err), sample.SpeedMS)
+		if wind.IsBan(err) {
+			_, _ = s.Transition(s.rootCtx, sample.RigID, model.DutyWindHold)
+		}
 	}
-	return ch.ApplyOpenSequence(ctx, steps)
+	return err
 }
 
-// SetServoPressure updates an aux pressure port for readiness checks.
-func (a *App) SetServoPressure(name string, kPa float64) error {
-	if a.aux == nil || a.aux.Pressure == nil {
-		return fmt.Errorf("aux pressure unavailable")
+func (s *Service) IngestLoad(sample model.LoadSample) {
+	s.LoadSensor.Put(sample)
+	s.CraneSvc.IngestLoad(sample)
+	if sample.MomentPct > s.Cfg.Limits.MaxMomentPct {
+		s.Interlock.SetLoadFault(sample.RigID, load.Wrap(sample.RigID, load.ErrMomentExceeded))
+		s.Alarms.RaiseMoment(sample.RigID, sample.MomentPct)
+	} else if sample.Stale {
+		s.Interlock.SetLoadFault(sample.RigID, load.Wrap(sample.RigID, load.ErrStaleLoad))
+		s.Alarms.RaiseStaleLoad(sample.RigID)
+	} else {
+		s.Interlock.SetLoadFault(sample.RigID, nil)
 	}
-	return a.aux.Pressure.SetPort(name, kPa, a.clk.Now())
 }
+
+func (s *Service) TickOnce() {
+	tick := s.Clock.AdvanceOne()
+	s.Alarms.Tick(time.Now())
+	for _, id := range s.Cfg.RigIDs {
+		if hookS, ok := s.HookSensor[id]; ok {
+			if p, ok := hookS.Last(id); ok {
+				sample, _ := hookS.ToLoadSample(id, false)
+				sample.MomentPct = p.MomentPct
+				s.IngestLoad(sample)
+			}
+		}
+		if anemo, ok := s.Anemo[id]; ok {
+			if w, ok := anemo.Last(id); ok {
+				_ = s.IngestWind(w)
+			}
+		}
+		st := model.RigStatus{RigID: id, Mode: s.FSM.ModeOf(id)}
+		if pose, ok := s.Store.GetPose(id); ok {
+			st.Pose = pose
+			st.MomentPct = pose.MomentPct
+		}
+		if sample, ok := s.LoadSensor.Get(id); ok {
+			st.Load = sample
+		}
+		st.WindHold = s.WindWindow.Active(id)
+		st.Interlocked = len(s.Interlock.Eval(id, interlock.MotionSlew)) > 0
+		s.Store.PutStatus(st)
+	}
+	_ = tick
+}
+
+func (s *Service) Cancel() { s.cancel() }

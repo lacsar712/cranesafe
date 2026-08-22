@@ -2,35 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Cranesafe — Slew MomentCell Counter</title>
-  <link rel="stylesheet" href="styles.css" />
+  <title>CraneSafe</title>
+  <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <header class="top">
-    <div class="brand">CRANESAFE</div>
-    <p class="tag">Hydroelectric slew radial gate interlock</p>
-  </header>
+  <header><h1>CraneSafe</h1><p>Tower crane moment &amp; wind interlock</p></header>
   <main>
-    <section class="panel" id="status-panel">
-      <h1>Dam status</h1>
-      <pre id="status">loading…</pre>
-    </section>
-    <section class="panel">
-      <h2>Boom bays</h2>
-      <div id="bays" class="bays"></div>
-    </section>
-    <section class="panel actions">
-      <h2>Controls</h2>
-      <button id="btn-refresh" type="button">Refresh</button>
-      <button id="btn-estop" type="button" class="danger">Emergency stop</button>
-      <button id="btn-clear" type="button">Clear E-stop</button>
-    </section>
-    <section class="panel">
-      <h2>Alarms</h2>
-      <ul id="alarms"></ul>
-    </section>
+    <section><h2>Rigs</h2><div id="rigs" class="grid"></div></section>
+    <section><h2>Alarms</h2><ul id="alarms"></ul></section>
+    <button id="btn-refresh">Refresh</button>
   </main>
-  <script src="app.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

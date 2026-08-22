@@ -1,78 +1,48 @@
-// Package journal appends slew operation events for post-shift review.
+// Package journal writes operator event journal lines.
 package journal
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
-	"time"
 )
 
-type Event struct {
-	At      time.Time `json:"at"`
-	Kind    string    `json:"kind"`
-	RigID   string    `json:"damId"`
-	Payload any       `json:"payload"`
-}
-
 type Writer struct {
-	mu    sync.Mutex
-	path  string
-	damID string
-	ring  []Event
-	limit int
-	file  *os.File
+	mu      sync.Mutex
+	path    string
+	buf     []string
+	maxBuf  int
+	enabled bool
 }
 
-func Open(path, damID string, memLimit int) (*Writer, error) {
-	if memLimit < 32 {
-		memLimit = 32
+func NewWriter(path string, maxBuf int) *Writer {
+	if maxBuf <= 0 {
+		maxBuf = 1000
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	return &Writer{path: path, damID: damID, ring: make([]Event, 0, memLimit), limit: memLimit, file: f}, nil
+	return &Writer{path: path, buf: []string{}, maxBuf: maxBuf, enabled: path != ""}
 }
 
-func (w *Writer) Close() error {
+func (w *Writer) Append(tick int64, rigID, kind, detail string) {
+	line := fmt.Sprintf("tick=%d rig=%s kind=%s detail=%s", tick, rigID, kind, detail)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.file == nil {
-		return nil
+	if len(w.buf) >= w.maxBuf {
+		w.buf = w.buf[1:]
 	}
-	err := w.file.Close()
-	w.file = nil
-	return err
-}
-
-func (w *Writer) Append(kind string, payload any) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	ev := Event{At: time.Now().UTC(), Kind: kind, RigID: w.damID, Payload: payload}
-	b, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	if w.file != nil {
-		if _, err := w.file.Write(append(b, '\n')); err != nil {
-			return fmt.Errorf("journal write: %w", err)
+	w.buf = append(w.buf, line)
+	if w.enabled {
+		f, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if err == nil {
+			_, _ = fmt.Fprintln(f, line)
+			_ = f.Close()
 		}
 	}
-	w.ring = append(w.ring, ev)
-	if len(w.ring) > w.limit {
-		w.ring = w.ring[len(w.ring)-w.limit:]
-	}
-	return nil
 }
 
-func (w *Writer) Recent() []Event {
+func (w *Writer) Snapshot() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	out := make([]Event, len(w.ring))
-	copy(out, w.ring)
+	out := make([]string, len(w.buf))
+	copy(out, w.buf)
 	return out
 }
-
-func (w *Writer) Path() string { return w.path }

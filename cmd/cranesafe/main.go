@@ -1,13 +1,12 @@
-// Command cranesafe runs the hydroelectric slew radial gate interlock service.
 package main
 
 import (
-	"flag"
+	"context"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
-	"path/filepath"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/lacsar712/cranesafe/internal/app"
@@ -16,42 +15,42 @@ import (
 )
 
 func main() {
-	cfgPath := flag.String("config", "", "optional JSON config path")
-	addr := flag.String("addr", "", "listen address override")
-	flag.Parse()
-
-	cfg, err := config.LoadJSON(*cfgPath)
-	if err != nil {
-		log.Fatalf("config: %v", err)
-	}
-	if *addr != "" {
-		cfg.ListenAddr = *addr
-	}
-
-	application, err := app.New(cfg)
-	if err != nil {
-		log.Fatalf("app: %v", err)
-	}
-	defer func() { _ = application.Close() }()
-
-	if err := application.SeedSensors(time.Now().UTC()); err != nil {
-		log.Fatalf("seed: %v", err)
-	}
-
-	static := web.Handler()
-	if cfg.StaticDir != "" {
-		if st, err := os.Stat(cfg.StaticDir); err == nil && st.IsDir() {
-			static = http.FileServer(http.Dir(cfg.StaticDir))
-		} else if abs, err := filepath.Abs(cfg.StaticDir); err == nil {
-			if st, err := os.Stat(abs); err == nil && st.IsDir() {
-				static = http.FileServer(http.Dir(abs))
-			}
+	cfg := config.Default()
+	if path := os.Getenv("CRANESAFE_CONFIG"); path != "" {
+		loaded, err := config.LoadFile(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "config: %v\n", err)
+			os.Exit(1)
 		}
+		cfg = loaded
 	}
-
-	handler := application.AttachHTTP(static)
-	fmt.Printf("cranesafe listening on %s dam=%s\n", cfg.ListenAddr, cfg.RigID)
-	if err := http.ListenAndServe(cfg.ListenAddr, handler); err != nil {
-		log.Fatal(err)
+	svc, err := app.New(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "app: %v\n", err)
+		os.Exit(1)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/api/", svc.Server.Handler())
+	mux.Handle("/", web.Handler())
+	httpSrv := &http.Server{Addr: cfg.ListenAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("cranesafe listening on %s\n", cfg.ListenAddr)
+		errCh <- httpSrv.ListenAndServe()
+	}()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case sig := <-sigCh:
+		fmt.Printf("shutdown: %s\n", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+		svc.Cancel()
+	case err := <-errCh:
+		if err != nil && err != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "http: %v\n", err)
+			os.Exit(1)
+		}
 	}
 }
